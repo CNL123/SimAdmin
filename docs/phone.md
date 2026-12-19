@@ -147,3 +147,34 @@ cargo test -p simadmin-call-core
 
 覆盖：内容未变时不产生变更、快照 `Arc` 复用、订阅广播、`AT+CLCC` 解析、
 非语音通话过滤、统计增量与回滚、删除/清空。
+
+---
+
+## 六、在本仓库（fork）上触发 CI 构建
+
+`.github/workflows/build-ota-package.yml` 里的发布步骤把
+`TARGET_REPO` 写死为上游 `3899/SimAdmin`，因此**在 fork 上运行会
+在 “Publish and mount release” 这一步失败**，报
+`HTTP 403: Resource not accessible by integration`。
+
+这是仓库原有行为（fork 无权写上游 release），与代码无关。
+
+判断构建是否成功，看这三步即可——它们通过就说明代码本身能编译：
+
+| 步骤 | 说明 |
+| --- | --- |
+| `Build backend` | Rust 交叉编译（aarch64 / x86_64 musl） |
+| `Build frontend` | `pnpm lint` + `vite build` |
+| `Package OTA` | 打包并校验 `meta.json` |
+
+在 fork 上验证时，建议手动触发并只勾选单一架构 + 标准版，
+避免触发不必要的矩阵构建：
+
+```bash
+gh workflow run build-ota-package.yml \
+  --ref <your-branch> \
+  -f version=auto \
+  -f release_type='预发布版（pre-release）' \
+  -f build_volte=false -f build_vowifi=false -f build_full=false \
+  -f arch_aarch64=false -f arch_armv7=false -f arch_x86_64=true
+```
