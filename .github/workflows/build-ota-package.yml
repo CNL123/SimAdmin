@@ -160,11 +160,15 @@ jobs:
               if build_full:
                   editions.append({'edition': 'full', 'edition_title': '完整版', 'branch': 'full'})
           else:
-              editions.append({
-                  'edition': 'standard',
-                  'edition_title': '标准版',
-                  'branch': ref_name
-              })
+              # fork / 其它仓库：公开源码只提供标准版，增强版分支不在源码树中。
+              if build_std:
+                  editions.append({
+                      'edition': 'standard',
+                      'edition_title': '标准版',
+                      'branch': ref_name
+                  })
+              if build_volte or build_vowifi or build_full:
+                  print("ℹ️ 当前仓库无私有增强分支源码，仅构建标准版。")
 
           matrix_include = []
           for ed in editions:
@@ -379,7 +383,7 @@ jobs:
       - name: Publish OTA packages and sync release notes
         env:
           GH_TOKEN: ${{ secrets.SIMADMIN_PUSH || secrets.SIMADMIN_RELEASE_TOKEN || github.token }}
-          TARGET_REPO: '3899/SimAdmin'
+          TARGET_REPO: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG_NAME: v${{ needs.prepare.outputs.version }}
           RELEASE_TYPE: ${{ inputs.release_type }}
@@ -676,7 +680,7 @@ jobs:
       - name: Build step summary
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET_REPO: '3899/SimAdmin'
+          TARGET_REPO: ${{ github.repository }}
         run: |
           python3 - <<'EOF'
           import os
