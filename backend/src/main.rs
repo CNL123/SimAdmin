@@ -27,6 +27,7 @@ use zbus::Connection;
 mod auth;
 mod automation;
 mod backup;
+mod call_monitor;
 mod cell_lock_store;
 mod config;
 mod db;
@@ -436,7 +437,18 @@ async fn main() -> Result<()> {
         });
     }
 
-    // 电话监听暂不启用
+    // 启动通话事件监听（D-Bus 信号驱动，替代前端轮询）
+    let call_registry = simadmin_call_core::CallRegistry::new();
+    let call_stats = simadmin_call_core::CallStatsCache::new();
+    if let Ok(stats) = app_db.get_call_stats() {
+        call_stats.reset(simadmin_call_core::CallCounters {
+            total: stats.total,
+            incoming: stats.incoming,
+            outgoing: stats.outgoing,
+            missed: stats.missed,
+            total_duration: stats.total_duration,
+        });
+    }
 
     // 自动初始化数据连接
     {
@@ -513,7 +525,22 @@ async fn main() -> Result<()> {
         data_user_disabled,
         airplane_mode_requested,
         cell_monitoring_active,
+        call_registry,
+        call_stats,
     });
+
+    // 通话事件监听器：把 ModemManager 的 Call 信号变成内存热状态。
+    {
+        let monitor = call_monitor::spawn_call_monitor(call_monitor::CallMonitorDeps {
+            connection: Arc::clone(&app_state.dbus_conn),
+            registry: app_state.call_registry.clone(),
+            database: Arc::clone(&app_state.database),
+            notification_sender: Arc::clone(&app_state.notification_sender),
+            active_calls: Arc::clone(&app_state.active_calls),
+            stats: app_state.call_stats.clone(),
+        });
+        let _ = app_state.call_monitor.set(monitor);
+    }
 
     app_state
         .hub_agent_manager
@@ -751,6 +778,10 @@ async fn main() -> Result<()> {
             get(get_calls_handler).options(options_handler),
         )
         .route(
+            "/api/calls/stream",
+            get(calls_stream_handler).options(options_handler),
+        )
+        .route(
             "/api/call/dial",
             post(dial_call_handler).options(options_handler),
         )
@@ -761,6 +792,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/call/hangup-all",
             post(hangup_all_calls_handler).options(options_handler),
+        )
+        .route(
+            "/api/call/dtmf",
+            post(send_dtmf_handler).options(options_handler),
         )
         .route(
             "/api/call/answer",

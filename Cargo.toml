@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
   "backend",
@@ -9,6 +9,7 @@ members = [
   "crates/simadmin-notify",
   "crates/simadmin-protocol",
   "crates/simadmin-sms-core",
+  "crates/simadmin-call-core",
 ]
 
 [workspace.package]

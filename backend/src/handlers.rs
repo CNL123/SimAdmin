@@ -4,8 +4,11 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{header, HeaderValue, StatusCode},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse,
+    },
     Json,
 };
 use serde::Deserialize;
@@ -3347,6 +3350,16 @@ pub async fn delete_sms_batch_handler(
 
 // ============ 电话功能 ============
 
+/// 用户完成拨号/接听/挂断后，让监听器尽快对齐一次真实状态。
+/// 非阻塞：监听器没启动或队列已满时直接跳过，不影响接口返回。
+fn request_call_reload(app: &AppState) {
+    if let Some(monitor) = app.call_monitor.get() {
+        monitor.request_reload();
+    }
+}
+
+/// 记录一通新通话。写入数据库后同步更新统计缓存，
+/// 之后的 `/api/call/history` 不再需要全表聚合。
 async fn track_call_start(
     app: &AppState,
     path: &str,
@@ -3355,6 +3368,7 @@ async fn track_call_start(
     answered: bool,
 ) {
     if let Ok(id) = app.database.insert_call(direction, phone_number, answered) {
+        app.call_stats.on_insert(direction);
         let mut active = app.active_calls.lock().await;
         active.insert(
             path.to_string(),
@@ -3362,6 +3376,7 @@ async fn track_call_start(
                 id,
                 answered_at: answered.then(std::time::Instant::now),
                 answered,
+                direction: direction.to_string(),
             },
         );
     }
@@ -3390,33 +3405,33 @@ async fn finish_tracked_call(app: &AppState, path: &str, answered_now: bool) {
             .answered_at
             .map(|at| at.elapsed().as_secs() as i64)
             .unwrap_or(0);
-        let _ = app
+        if app
             .database
-            .update_call_end(record.id, duration, record.answered || answered_now);
+            .update_call_end(record.id, duration, record.answered || answered_now)
+            .is_ok()
+        {
+            app.call_stats
+                .on_end(&record.direction, &record.direction, duration, record.answered || answered_now);
+        }
     }
 }
 
+/// GET /api/calls
+///
+/// 直接读事件驱动维护的内存快照：无 D-Bus 往返、无序列化、无锁争用。
+/// 旧实现每次请求都要 `ListCalls` + 每通电话一次 `GetAll`。
 pub async fn get_calls_handler(State(app): State<AppState>) -> impl IntoResponse {
-    match list_current_calls(&app.dbus_conn).await {
-        Ok(data) => {
-            for call in &data.calls {
-                if matches!(call.state.as_str(), "active" | "held") {
-                    mark_tracked_call_answered(&app, &call.path).await;
-                }
-            }
-            (
-                StatusCode::OK,
-                Json(ApiResponse::success_with_message("Success", data)),
-            )
-        }
-        Err(e) => (
-            StatusCode::OK,
-            Json(ApiResponse::<CallListResponse>::error(format!(
-                "Failed: {}",
-                e
-            ))),
-        ),
+    let snapshot = app.call_registry.snapshot();
+    // 包体已在状态变化时预计算好，这里只做一次 Arc 克隆 + 零拷贝写出。
+    let mut response = (StatusCode::OK, snapshot.body.to_string()).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(version) = HeaderValue::from_str(&snapshot.version.to_string()) {
+        response.headers_mut().insert("X-Call-Version", version);
     }
+    response
 }
 
 pub async fn dial_call_handler(
@@ -3435,6 +3450,14 @@ pub async fn dial_call_handler(
     match make_call(&app.dbus_conn, &phone_number).await {
         Ok(path) => {
             track_call_start(&app, &path, "outgoing", &phone_number, false).await;
+            // 立即把新通话放进热状态，前端第一次读就能看到「拨号中」。
+            app.call_registry.upsert(simadmin_call_core::CallInfo::new(
+                path.clone(),
+                phone_number.clone(),
+                simadmin_call_core::CallState::Dialing,
+                simadmin_call_core::CallDirection::Outgoing,
+            ));
+            request_call_reload(&app);
             (
                 StatusCode::OK,
                 Json(ApiResponse::success_with_message(
@@ -3469,11 +3492,17 @@ pub async fn hangup_call_handler(
                 if call.direction == "incoming"
                     && matches!(call.state.as_str(), "incoming" | "waiting")
                 {
-                    let _ = app
+                    if app
                         .database
-                        .insert_call("missed", &call.phone_number, false);
+                        .insert_call("missed", &call.phone_number, false)
+                        .is_ok()
+                    {
+                        app.call_stats.on_insert("missed");
+                    }
                 }
             }
+            app.call_registry.remove(&payload.path);
+            request_call_reload(&app);
             (
                 StatusCode::OK,
                 Json(ApiResponse::success_with_message("Call hung up", json!({}))),
@@ -3500,12 +3529,18 @@ pub async fn hangup_all_calls_handler(State(app): State<AppState>) -> impl IntoR
                     if call.direction == "incoming"
                         && matches!(call.state.as_str(), "incoming" | "waiting")
                     {
-                        let _ = app
+                        if app
                             .database
-                            .insert_call("missed", &call.phone_number, false);
+                            .insert_call("missed", &call.phone_number, false)
+                            .is_ok()
+                        {
+                            app.call_stats.on_insert("missed");
+                        }
                     }
                 }
             }
+            app.call_registry.clear();
+            request_call_reload(&app);
             (
                 StatusCode::OK,
                 Json(ApiResponse::success_with_message(
@@ -3535,6 +3570,7 @@ pub async fn answer_call_handler(
                 track_call_start(&app, &payload.path, "incoming", &call.phone_number, true).await;
                 mark_tracked_call_answered(&app, &payload.path).await;
             }
+            request_call_reload(&app);
             (
                 StatusCode::OK,
                 Json(ApiResponse::success_with_message(
@@ -3553,21 +3589,57 @@ pub async fn answer_call_handler(
     }
 }
 
+/// POST /api/call/dtmf
+///
+/// 通话中按键（语音菜单、查话费等）。不触碰通话记录，
+/// 因此不会写库、不会广播状态变更。
+pub async fn send_dtmf_handler(
+    State(app): State<AppState>,
+    Json(payload): Json<SendDtmfRequest>,
+) -> impl IntoResponse {
+    match modem_manager::send_dtmf(&app.dbus_conn, &payload.path, &payload.digits).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(ApiResponse::success_with_message("DTMF sent", json!({}))),
+        ),
+        Err(e) => (
+            StatusCode::OK,
+            Json(ApiResponse::<serde_json::Value>::error(format!(
+                "Failed to send DTMF: {}",
+                e
+            ))),
+        ),
+    }
+}
+
+/// GET /api/call/history
+///
+/// 统计部分走内存增量缓存；只有记录列表需要一次带索引的分页查询。
 pub async fn get_call_history_handler(
-    State(db): State<Arc<Database>>,
+    State(app): State<AppState>,
     Query(params): Query<CallHistoryRequest>,
 ) -> (StatusCode, Json<ApiResponse<CallHistoryResponse>>) {
     let limit = if params.limit > 0 { params.limit } else { 50 };
     let offset = if params.offset >= 0 { params.offset } else { 0 };
-    match (db.get_call_history(limit, offset), db.get_call_stats()) {
-        (Ok(records), Ok(stats)) => (
-            StatusCode::OK,
-            Json(ApiResponse::success_with_message(
-                "Success",
-                CallHistoryResponse { records, stats },
-            )),
-        ),
-        (Err(e), _) | (_, Err(e)) => (
+    match app.database.get_call_history(limit, offset) {
+        Ok(records) => {
+            let counters = app.call_stats.snapshot();
+            let stats = crate::db::CallStats {
+                total: counters.total,
+                incoming: counters.incoming,
+                outgoing: counters.outgoing,
+                missed: counters.missed,
+                total_duration: counters.total_duration,
+            };
+            (
+                StatusCode::OK,
+                Json(ApiResponse::success_with_message(
+                    "Success",
+                    CallHistoryResponse { records, stats },
+                )),
+            )
+        }
+        Err(e) => (
             StatusCode::OK,
             Json(ApiResponse::<CallHistoryResponse>::error(format!(
                 "Failed: {}",
@@ -3578,17 +3650,20 @@ pub async fn get_call_history_handler(
 }
 
 pub async fn delete_call_history_handler(
-    State(db): State<Arc<Database>>,
+    State(app): State<AppState>,
     Path(id): Path<i64>,
 ) -> (StatusCode, Json<ApiResponse<serde_json::Value>>) {
-    match db.delete_call(id) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(ApiResponse::success_with_message(
-                "Call record deleted",
-                json!({}),
-            )),
-        ),
+    match app.database.delete_call(id) {
+        Ok(()) => {
+            refresh_call_stats(&app);
+            (
+                StatusCode::OK,
+                Json(ApiResponse::success_with_message(
+                    "Call record deleted",
+                    json!({}),
+                )),
+            )
+        }
         Err(e) => (
             StatusCode::OK,
             Json(ApiResponse::error(format!("Failed: {}", e))),
@@ -3597,16 +3672,19 @@ pub async fn delete_call_history_handler(
 }
 
 pub async fn clear_call_history_handler(
-    State(db): State<Arc<Database>>,
+    State(app): State<AppState>,
 ) -> (StatusCode, Json<ApiResponse<serde_json::Value>>) {
-    match db.clear_all_calls() {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(ApiResponse::success_with_message(
-                "Call history cleared",
-                json!({}),
-            )),
-        ),
+    match app.database.clear_all_calls() {
+        Ok(()) => {
+            app.call_stats.on_clear();
+            (
+                StatusCode::OK,
+                Json(ApiResponse::success_with_message(
+                    "Call history cleared",
+                    json!({}),
+                )),
+            )
+        }
         Err(e) => (
             StatusCode::OK,
             Json(ApiResponse::error(format!("Failed: {}", e))),
@@ -3614,6 +3692,75 @@ pub async fn clear_call_history_handler(
     }
 }
 
+/// 删除/清空后从数据库重新校正一次统计缓存。
+/// 这类操作频率极低，用一次聚合换取绝对正确是划算的。
+fn refresh_call_stats(app: &AppState) {
+    if let Ok(stats) = app.database.get_call_stats() {
+        app.call_stats.reset(simadmin_call_core::CallCounters {
+            total: stats.total,
+            incoming: stats.incoming,
+            outgoing: stats.outgoing,
+            missed: stats.missed,
+            total_duration: stats.total_duration,
+        });
+    }
+}
+
+/// GET /api/calls/stream
+///
+/// Server-Sent Events：一次连接持续推送通话变化。
+/// 前端不再需要 3 秒轮询，待机时连接完全静默（只有 25 秒一次的心跳注释）。
+pub async fn calls_stream_handler(
+    State(app): State<AppState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let registry = app.call_registry.clone();
+    let receiver = registry.subscribe();
+    let initial = registry.snapshot();
+
+    let state = (registry, receiver, Some(initial));
+    let stream = futures_util::stream::unfold(state, |(registry, mut receiver, initial)| async move {
+        // 第一帧直接下发当前快照，避免前端建连后还要等下一次变化。
+        if let Some(snapshot) = initial {
+            return Some((
+                calls_event(&snapshot),
+                (registry, receiver, None),
+            ));
+        }
+
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(25));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+
+        let event = tokio::select! {
+            changed = receiver.recv() => match changed {
+                Ok(snapshot) => calls_event(&snapshot),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "call stream lagged, resending snapshot");
+                    calls_event(&registry.snapshot())
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return None;
+                }
+            },
+            _ = heartbeat.tick() => Ok(Event::default().comment("ping")),
+        };
+
+        Some((event, (registry, receiver, None)))
+    });
+
+    Sse::new(stream).keep_alive(
+        axum::response::sse::KeepAlive::new()
+            .interval(std::time::Duration::from_secs(25))
+            .text("keep-alive"),
+    )
+}
+
+fn calls_event(snapshot: &simadmin_call_core::Snapshot) -> Result<Event, std::convert::Infallible> {
+    Ok(Event::default()
+        .event("calls")
+        .id(snapshot.version.to_string())
+        .data(snapshot.json.to_string()))
+}
 pub async fn get_call_settings_handler(State(conn): State<Arc<Connection>>) -> impl IntoResponse {
     match get_call_settings(&conn).await {
         Ok(data) => (

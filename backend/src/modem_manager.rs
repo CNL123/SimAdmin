@@ -6113,7 +6113,7 @@ fn at_call_path(index: &str) -> String {
     format!("at://call/{index}")
 }
 
-fn is_at_call_path(path: &str) -> bool {
+pub fn is_at_call_path(path: &str) -> bool {
     path.starts_with("at://call/")
 }
 
@@ -6158,6 +6158,14 @@ fn parse_at_clcc_line(line: &str) -> Option<CallInfo> {
 async fn list_at_calls(conn: &Connection) -> Result<Vec<CallInfo>, String> {
     let output = run_direct_at_command(conn, "AT+CLCC").await?;
     Ok(output.lines().filter_map(parse_at_clcc_line).collect())
+}
+
+/// 供通话监听器使用的 AT 兜底查询。
+///
+/// `make_call` 会优先走 AT 拨号，此时 ModemManager 的 `ListCalls` 是空的，
+/// 只有 `AT+CLCC` 能看到这通话。监听器需要据此补上这部分状态。
+pub async fn list_current_at_calls(conn: &Connection) -> Result<Vec<CallInfo>, String> {
+    list_at_calls(conn).await
 }
 
 async fn create_and_start_at_call(conn: &Connection, phone_number: &str) -> Result<String, String> {
@@ -6287,6 +6295,38 @@ pub async fn get_call_by_path(conn: &Connection, call_path: &str) -> zbus::Resul
         }
     }
     get_call_info(conn, call_path).await
+}
+
+/// 校验 DTMF 字符集。ModemManager 只接受 `0-9`、`*`、`#`、`A-D`。
+fn sanitize_dtmf(digits: &str) -> Result<String, String> {
+    let trimmed = digits.trim();
+    if trimmed.is_empty() {
+        return Err("DTMF digits are required".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '*' | '#' | 'A' | 'B' | 'C' | 'D'))
+    {
+        return Err("DTMF digits may only contain 0-9, *, # and A-D".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 通话中发送 DTMF。ModemManager 走 `Call.SendDtmf`，AT 通道走 `AT+VTS`。
+pub async fn send_dtmf(conn: &Connection, call_path: &str, digits: &str) -> zbus::Result<()> {
+    let digits = sanitize_dtmf(digits).map_err(zbus::fdo::Error::InvalidArgs)?;
+    with_serial(async {
+        if is_at_call_path(call_path) {
+            run_direct_at_command(conn, &format!("AT+VTS={digits}"))
+                .await
+                .map_err(zbus::fdo::Error::Failed)?;
+            return Ok(());
+        }
+        let call_proxy = Proxy::new(conn, MM_SERVICE, call_path, MM_CALL).await?;
+        call_proxy.call::<_, _, ()>("SendDtmf", &(digits.as_str(),)).await?;
+        Ok(())
+    })
+    .await
 }
 
 pub async fn get_call_settings(conn: &Connection) -> zbus::Result<CallSettingsResponse> {

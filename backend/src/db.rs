@@ -2369,31 +2369,26 @@ impl Database {
     pub fn get_call_stats(&self) -> Result<CallStats> {
         let conn = self.conn.lock().unwrap();
 
-        let total: i64 =
-            conn.query_row("SELECT COUNT(*) FROM call_history", [], |row| row.get(0))?;
-
-        let incoming: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM call_history WHERE direction = 'incoming'",
+        // 单次聚合取代 5 次独立全表扫描：
+        // 原先每次翻页都要扫 5 遍表，记录多了之后接口会明显变慢。
+        let (total, incoming, outgoing, missed, total_duration) = conn.query_row(
+            "SELECT
+                 COUNT(*),
+                 COALESCE(SUM(direction = 'incoming'), 0),
+                 COALESCE(SUM(direction = 'outgoing'), 0),
+                 COALESCE(SUM(direction = 'missed'), 0),
+                 COALESCE(SUM(CASE WHEN answered = 1 THEN duration ELSE 0 END), 0)
+             FROM call_history",
             [],
-            |row| row.get(0),
-        )?;
-
-        let outgoing: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM call_history WHERE direction = 'outgoing'",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let missed: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM call_history WHERE direction = 'missed'",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let total_duration: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(duration), 0) FROM call_history WHERE answered = 1",
-            [],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
         )?;
 
         Ok(CallStats {
@@ -2403,6 +2398,29 @@ impl Database {
             missed,
             total_duration,
         })
+    }
+
+    /// 按 ID 读取单条通话记录（通话结束时用于派发通知）。
+    pub fn get_call_by_id(&self, id: i64) -> Result<Option<CallRecord>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, direction, phone_number, duration, start_time, end_time, answered
+             FROM call_history
+             WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(CallRecord {
+                    id: row.get(0)?,
+                    direction: row.get(1)?,
+                    phone_number: row.get(2)?,
+                    duration: row.get(3)?,
+                    start_time: row.get(4)?,
+                    end_time: row.get(5)?,
+                    answered: row.get::<_, i32>(6)? != 0,
+                })
+            },
+        )
+        .optional()
     }
 
     /// 删除单条通话记录

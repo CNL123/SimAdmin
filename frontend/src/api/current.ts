@@ -954,6 +954,13 @@ export class SimAdminCurrentAPI {
     })
   }
 
+  async sendDtmf(path: string, digits: string) {
+    return this.request<ApiResponse<Record<string, never>>>('/call/dtmf', {
+      method: 'POST',
+      body: JSON.stringify({ path, digits }),
+    })
+  }
+
   async getCallHistory(params?: { limit?: number; offset?: number }) {
     const query = new URLSearchParams()
     if (params?.limit) query.append('limit', params.limit.toString())

@@ -1806,6 +1806,7 @@ dependencies = [
  "sha2",
  "simadmin-agent",
  "simadmin-auth",
+ "simadmin-call-core",
  "simadmin-device-runtime",
  "simadmin-notify",
  "simadmin-protocol",
@@ -1850,6 +1851,17 @@ dependencies = [
  "base64",
  "ring",
  "serde",
+]
+
+[[package]]
+name = "simadmin-call-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

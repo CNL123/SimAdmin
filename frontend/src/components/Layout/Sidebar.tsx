@@ -27,6 +27,7 @@ import {
   Shield as SecurityIcon,
   SettingsBackupRestore as BackupRestoreIcon,
   WorkspacePremium as MedalIcon,
+  Phone as PhoneIcon,
 } from '@mui/icons-material'
 import { useAboutDialog } from '../../contexts/AboutDialogContext'
 
@@ -64,7 +65,7 @@ const menuGroups: MenuConfigItem[] = [
   { type: 'direct', path: '/', label: '仪表盘', icon: DashboardIcon },
   { type: 'direct', path: '/sim', label: 'SIM 卡', icon: SimIcon },
   { type: 'direct', path: '/sms', label: '短信管理', icon: SmsIcon },
-  // { path: '/phone', label: '电话管理', icon: PhoneIcon },
+  { type: 'direct', path: '/phone', label: '电话管理', icon: PhoneIcon },
   {
     type: 'group',
     label: '网络',

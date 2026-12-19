@@ -642,6 +642,13 @@ pub struct HangupCallRequest {
     pub path: String,
 }
 
+/// 通话中按键（DTMF）。`digits` 支持 `0-9`、`*`、`#`、`A-D`。
+#[derive(Debug, Deserialize)]
+pub struct SendDtmfRequest {
+    pub path: String,
+    pub digits: String,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct CallHistoryRequest {
     #[serde(default = "default_page_size")]

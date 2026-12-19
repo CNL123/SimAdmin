@@ -52,6 +52,7 @@ SimAdmin 是一套面向 Debian 蜂窝 CPE、随身 WiFi、软路由类设备的
 *   📜 **[版本更新记录](./docs/changelog.md)**：历史版本详细的更新说明日志。
 *   ⚙️ **[运行环境与系统管理](./docs/environment.md)**：目标设备硬件与依赖指令要求、默认安装路径、eSIM 管理机制、systemd 服务维护及数据持久化。
 *   🛠️ **[开发者指南](./docs/developer.md)**：项目工程结构、前端与后端开发编译、OTA 构建、ADB 部署调试及 D-Bus 接口说明。
+*   📞 **[电话功能](./docs/phone.md)**：通话拨号/接听/挂断/DTMF、通话记录，以及基于 D-Bus 事件驱动的实时通话状态推送与性能说明。
 *   🔌 **[REST API 接口文档](./bruno-api/README.md)**：详细的 REST API 路由映射表、请求/响应报文规约与 Bruno API 调试集合。
 
 ---

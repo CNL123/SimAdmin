@@ -45,6 +45,7 @@ import {
 } from '@mui/icons-material'
 import { type CallInfo, type CallRecord, type CallStats } from '../api/current'
 import { useSimAdminApi } from '../contexts/ApiContext'
+import { useCallsRealtime } from '../hooks/useCallsRealtime'
 
 const dialpadButtons = [
   ['1', '2', '3'],
@@ -111,8 +112,7 @@ function getCallIcon(direction: string, answered: boolean) {
 export default function PhonePage() {
   const api = useSimAdminApi()
   const [tabValue, setTabValue] = useState(0)
-  const [calls, setCalls] = useState<CallInfo[]>([])
-  const [, setCallsLoading] = useState(false)
+  const { calls, connection, refresh: refreshCalls } = useCallsRealtime(api)
   const [dialNumber, setDialNumber] = useState('')
   const [dialLoading, setDialLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -121,18 +121,6 @@ export default function PhonePage() {
   const [callStats, setCallStats] = useState<CallStats>(emptyStats)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [clearDialogOpen, setClearDialogOpen] = useState(false)
-
-  const fetchCalls = useCallback(async () => {
-    setCallsLoading(true)
-    try {
-      const response = await api.getCalls()
-      setCalls(response.data?.calls ?? [])
-    } catch (err) {
-      console.warn('获取通话列表失败:', err)
-    } finally {
-      setCallsLoading(false)
-    }
-  }, [api])
 
   const fetchCallHistory = useCallback(async () => {
     setHistoryLoading(true)
@@ -147,14 +135,10 @@ export default function PhonePage() {
     }
   }, [api])
 
+  // 通话状态由 SSE 推送；这里只在挂载时拉一次通话记录。
   useEffect(() => {
-    void fetchCalls()
     void fetchCallHistory()
-    const timer = window.setInterval(() => {
-      void fetchCalls()
-    }, 3000)
-    return () => window.clearInterval(timer)
-  }, [fetchCalls, fetchCallHistory])
+  }, [fetchCallHistory])
 
   const handleDialpadPress = (digit: string) => {
     setDialNumber((prev) => prev + digit)
@@ -173,13 +157,9 @@ export default function PhonePage() {
     try {
       const response = await api.dialCall(target)
       const path = response.data?.path
-      if (path) {
-        setCalls((prev) => (
-          prev.some((call) => call.path === path)
-            ? prev
-            : [{ path, phone_number: target, state: 'dialing', direction: 'outgoing' }, ...prev]
-        ))
-      }
+      // 通话状态由后端 SSE 推送，这里只做一次兜底刷新，
+      // 避免推送尚未到达时界面短暂空白。
+      if (path) void refreshCalls()
       setSuccess(`正在拨打 ${target}`)
       setDialNumber('')
       void fetchCallHistory()
@@ -200,9 +180,8 @@ export default function PhonePage() {
       } else {
         await api.hangupAllCalls()
       }
-      setCalls([])
       setSuccess('已挂断所有通话')
-      void fetchCalls()
+      void refreshCalls()
       void fetchCallHistory()
     } catch (err) {
       setError(err instanceof Error ? err.message : '挂断失败')
@@ -215,12 +194,22 @@ export default function PhonePage() {
     try {
       await api.answerCall(call.path)
       setSuccess(`已接听 ${call.phone_number || '来电'}`)
-      void fetchCalls()
+      void refreshCalls()
     } catch (err) {
       setError(err instanceof Error ? err.message : '接听失败')
     }
   }
 
+  // 通话中按键（语音菜单 / 查话费）。
+  // 只降级提示，不打断通话：DTMF 失败通常只是 modem 不支持。
+  const handleDtmf = async (digit: string) => {
+    if (!singleCall) return
+    try {
+      await api.sendDtmf(singleCall.path, digit)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '按键发送失败')
+    }
+  }
   const handleDeleteRecord = async (id: number) => {
     setError(null)
     try {
@@ -255,6 +244,27 @@ export default function PhonePage() {
     <Box>
       <Box display="flex" alignItems="center" gap={1} mb={2}>
         <Typography variant="h5" fontWeight={700}>电话管理</Typography>
+        {connection === 'live' ? (
+          <Chip
+            label="实时"
+            size="small"
+            color="success"
+            variant="outlined"
+            title="通话状态由服务端主动推送，无需轮询"
+          />
+        ) : (
+          <Chip
+            label={connection === 'degraded' ? '降级轮询' : '连接中'}
+            size="small"
+            color={connection === 'degraded' ? 'warning' : 'default'}
+            variant="outlined"
+            title={
+              connection === 'degraded'
+                ? '实时推送不可用，已退回 30 秒低频轮询'
+                : '正在建立实时推送连接'
+            }
+          />
+        )}
       </Box>
 
       <Snackbar open={!!error} autoHideDuration={4000} resumeHideDuration={3000} onClose={() => setError(null)} anchorOrigin={{ vertical: 'top', horizontal: 'center' }}>
@@ -308,6 +318,31 @@ export default function PhonePage() {
           </Box>
         </Paper>
       </Fade>
+
+      {/* 通话中才出现的按键面板：复用拨号盘布局，但直接向通话下发 DTMF。 */}
+      {singleCall && singleCall.state === 'active' && (
+        <Card variant="outlined" sx={{ mb: 2 }}>
+          <CardContent>
+            <Box display="flex" alignItems="center" gap={1} mb={1.5}>
+              <Dialpad fontSize="small" color="primary" />
+              <Typography variant="subtitle2" fontWeight={600}>通话中按键（DTMF）</Typography>
+            </Box>
+            <Box display="flex" flexWrap="wrap" gap={1}>
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'].map((digit) => (
+                <Button
+                  key={digit}
+                  variant="outlined"
+                  size="small"
+                  onClick={() => void handleDtmf(digit)}
+                  sx={{ minWidth: 48, height: 48, borderRadius: 2, fontSize: '1.1rem' }}
+                >
+                  {digit}
+                </Button>
+              ))}
+            </Box>
+          </CardContent>
+        </Card>
+      )}
 
       <Tabs value={tabValue} onChange={(_, value: number) => setTabValue(value)} sx={{ mb: 2 }}>
         <Tab icon={<Dialpad />} label="拨号" iconPosition="start" />

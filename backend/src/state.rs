@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use zbus::Connection;
 
 use crate::cell_lock_store::CellLockStore;
+use crate::call_monitor::CallMonitorHandle;
 use crate::config::ConfigManager;
 use crate::db::Database;
 use crate::device_network::DdnsManager;
@@ -18,12 +19,15 @@ use crate::hub_agent::HubAgentManager;
 use crate::notification::NotificationSender;
 use crate::sms_listener::SmsResyncHandle;
 use crate::system_event::SystemEventEmitter;
+use simadmin_call_core::{CallRegistry, CallStatsCache};
 
 #[derive(Clone)]
 pub struct ActiveCallRecord {
     pub id: i64,
     pub answered_at: Option<Instant>,
     pub answered: bool,
+    /// 建立时的方向，结束时用于统计迁移。
+    pub direction: String,
 }
 
 /// 应用全局状态
@@ -53,6 +57,12 @@ pub struct AppState {
     /// 小区/信号轮询是否已按需唤醒。
     pub cell_monitoring_active: Arc<AtomicBool>,
     pub hub_agent_manager: Arc<HubAgentManager>,
+    /// 通话热状态（事件驱动，HTTP 读接口零 D-Bus 往返）。
+    pub call_registry: CallRegistry,
+    /// 通话统计增量缓存（避免每次翻页都做全表聚合）。
+    pub call_stats: CallStatsCache,
+    /// 通话事件监听器句柄（用户操作后主动触发一次对齐）。
+    pub call_monitor: Arc<tokio::sync::OnceCell<CallMonitorHandle>>,
 }
 
 pub struct AppStateDependencies {
@@ -67,6 +77,8 @@ pub struct AppStateDependencies {
     pub data_user_disabled: Arc<AtomicBool>,
     pub airplane_mode_requested: Arc<AtomicBool>,
     pub cell_monitoring_active: Arc<AtomicBool>,
+    pub call_registry: CallRegistry,
+    pub call_stats: CallStatsCache,
 }
 
 impl AppState {
@@ -84,6 +96,8 @@ impl AppState {
             data_user_disabled,
             airplane_mode_requested,
             cell_monitoring_active,
+            call_registry,
+            call_stats,
         } = dependencies;
         Self {
             dbus_conn,
@@ -101,6 +115,9 @@ impl AppState {
             airplane_mode_requested,
             cell_monitoring_active,
             hub_agent_manager: Arc::new(HubAgentManager::new()),
+            call_registry,
+            call_stats,
+            call_monitor: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 }
@@ -153,6 +170,18 @@ impl FromRef<AppState> for Arc<EsimSupervisor> {
 impl FromRef<AppState> for Arc<Mutex<CellLockStore>> {
     fn from_ref(state: &AppState) -> Self {
         state.cell_lock.clone()
+    }
+}
+
+impl FromRef<AppState> for CallRegistry {
+    fn from_ref(state: &AppState) -> Self {
+        state.call_registry.clone()
+    }
+}
+
+impl FromRef<AppState> for CallStatsCache {
+    fn from_ref(state: &AppState) -> Self {
+        state.call_stats.clone()
     }
 }
 

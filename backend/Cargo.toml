@@ -38,6 +38,7 @@ simadmin-device-runtime = { path = "../crates/simadmin-device-runtime" }
 simadmin-protocol = { path = "../crates/simadmin-protocol" }
 simadmin-notify = { path = "../crates/simadmin-notify" }
 simadmin-sms-core = { path = "../crates/simadmin-sms-core" }
+simadmin-call-core = { path = "../crates/simadmin-call-core" }
 
 [dev-dependencies]
 tempfile = "3"
